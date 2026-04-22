@@ -1,0 +1,18 @@
+data:
+  elliptic_path: "data/raw/elliptic/"
+  ethereum_path: "data/raw/ethereum/"
+  period: ["2024-01-01", "2025-12-31"]
+
+model:
+  graphsage:
+    hidden_dim: 256
+    num_layers: 3
+    dropout: 0.3
+  isolation_forest:
+    contamination: 0.026
+  threshold: 0.65
+
+anomaly:
+  whale_transfer_pct: 0.10
+  wallet_drain_pct: 0.95
+  inflow_spike_btc: 30000
