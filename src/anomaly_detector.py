@@ -6,42 +6,57 @@ import warnings
 warnings.filterwarnings("ignore")
 
 
+def _norm(scores: np.ndarray) -> np.ndarray:
+    mn, mx = scores.min(), scores.max()
+    return (scores - mn) / (mx - mn + 1e-8)
+
+
 class AnomalyDetector:
     """
-    Главен клас за откриване на аномалии.
-    Обединява Isolation Forest, Random Forest и GraphSAGE
-    в един ансамблов pipeline.
+    Ансамблов детектор на аномалии:
+    Isolation Forest + One-Class SVM + LOF + Autoencoder + GraphSAGE
     """
 
     def __init__(self, threshold: float = 0.5,
-                 w_if: float = 0.2, w_rf: float = 0.5, w_gs: float = 0.3):
+                 w_if:  float = 0.25,
+                 w_svm: float = 0.10,
+                 w_lof: float = 0.10,
+                 w_ae:  float = 0.25,
+                 w_gs:  float = 0.30):
         self.threshold = threshold
-        self.w_if = w_if
-        self.w_rf = w_rf
-        self.w_gs = w_gs
+        self.w_if  = w_if
+        self.w_svm = w_svm
+        self.w_lof = w_lof
+        self.w_ae  = w_ae
+        self.w_gs  = w_gs
 
-        self.if_model = None
-        self.rf_model = None
-        self.gs_model = None
+        self.if_model  = None
+        self.svm_model = None
+        self.lof_model = None
+        self.ae_model  = None
+        self.gs_model  = None
         self.is_fitted = False
 
     # ── Обучение ──────────────────────────────────────────────────────────────
 
     def fit(self, X: np.ndarray, y: np.ndarray,
             edge_index: np.ndarray = None):
-        from models import (train_isolation_forest, train_random_forest,
-                            train_graphsage)
+        from models import (train_isolation_forest, train_one_class_svm,
+                            train_lof, train_autoencoder, train_graphsage)
 
         print("=" * 50)
         print("ОБУЧЕНИЕ НА АНСАМБЛОВ ДЕТЕКТОР")
         print("=" * 50)
 
-        self.if_model, _, _        = train_isolation_forest(X)
-        self.rf_model, self.rf_metrics = train_random_forest(X, y)
-        self.gs_model, _, self.gs_metrics = train_graphsage(
+        self.if_model,  _, self.if_scores,  _ = train_isolation_forest(X)
+        self.svm_model, _, self.svm_scores, _ = train_one_class_svm(X)
+        self.lof_model, _, self.lof_scores, _ = train_lof(X)
+        self.ae_model,  _, self.ae_scores,  _ = train_autoencoder(X, y)
+        self.gs_model,     self.gs_probs, self.gs_metrics = train_graphsage(
             X, y, edge_index=edge_index, epochs=30
         )
-        self.X_train = X
+
+        self.X_train   = X
         self.is_fitted = True
         print("\nОбучението завърши успешно.")
         return self
@@ -50,7 +65,6 @@ class AnomalyDetector:
 
     def predict_scores(self, X: np.ndarray,
                        edge_index: np.ndarray = None) -> np.ndarray:
-        """Връща непрекъсната оценка за всяка транзакция [0, 1]."""
         if not self.is_fitted:
             raise RuntimeError("Моделът не е обучен. Извикай .fit() първо.")
 
@@ -59,28 +73,42 @@ class AnomalyDetector:
 
         # Isolation Forest
         if_scores = -self.if_model.score_samples(X)
-        if_norm   = ((if_scores - if_scores.min()) /
-                     (if_scores.max() - if_scores.min() + 1e-8))
+        if_norm   = _norm(if_scores)
 
-        # Random Forest
-        rf_probs = self.rf_model.predict_proba(X)[:, 1]
+        # One-Class SVM
+        svm_scores = -self.svm_model.score_samples(X)
+        svm_norm   = _norm(svm_scores)
+
+        # LOF — използваме запазените scores от обучение
+        # (LOF novelty=False не поддържа predict на нови данни)
+        if len(X) == len(self.lof_scores):
+            lof_norm = _norm(self.lof_scores)
+        else:
+            lof_norm = np.zeros(len(X))
+
+        # Autoencoder
+        X_tensor  = __import__("torch").tensor(X, dtype=__import__("torch").float32)
+        self.ae_model.eval()
+        ae_scores = self.ae_model.reconstruction_error(X_tensor).numpy()
+        ae_norm   = _norm(ae_scores)
 
         # GraphSAGE
         data = build_graph(X, np.zeros(len(X)), edge_index)
         self.gs_model.eval()
-        with torch.no_grad():
-            out = self.gs_model(data.x, data.edge_index)
-            gs_probs = torch.softmax(out, dim=1)[:, 1].numpy()
+        with __import__("torch").no_grad():
+            out      = self.gs_model(data.x, data.edge_index)
+            gs_probs = __import__("torch").softmax(out, dim=1)[:, 1].numpy()
 
-        # Ансамбъл
-        scores = (self.w_if * if_norm +
-                  self.w_rf * rf_probs +
-                  self.w_gs * gs_probs)
+        # Претеглен ансамбъл
+        scores = (self.w_if  * if_norm  +
+                  self.w_svm * svm_norm +
+                  self.w_lof * lof_norm +
+                  self.w_ae  * ae_norm  +
+                  self.w_gs  * gs_probs)
         return scores
 
     def predict(self, X: np.ndarray,
                 edge_index: np.ndarray = None) -> np.ndarray:
-        """Връща бинарна класификация: 1 = аномалия, 0 = нормална."""
         scores = self.predict_scores(X, edge_index)
         return (scores >= self.threshold).astype(int)
 
@@ -88,7 +116,6 @@ class AnomalyDetector:
 
     def evaluate(self, X: np.ndarray, y: np.ndarray,
                  edge_index: np.ndarray = None) -> dict:
-        """Изчислява метриките върху тестови данни."""
         scores = self.predict_scores(X, edge_index)
         preds  = (scores >= self.threshold).astype(int)
 
@@ -120,35 +147,45 @@ class AnomalyDetector:
         print(f"  Recall    : {m['recall']:.3f}")
         print(f"  F1        : {m['f1']:.3f}")
         print(f"  AUC-ROC   : {m['auc']:.3f}")
-        print(f"  TP={m['tp']}  FP={m['fp']}  TN={m['tn']}  FN={m['fn']}")
+        print(f"  TP={m['tp']}  FP={m['fp']}  "
+              f"TN={m['tn']}  FN={m['fn']}")
         print("=" * 50)
 
     # ── Топ аномалии ──────────────────────────────────────────────────────────
 
     def top_anomalies(self, X: np.ndarray, df: pd.DataFrame,
                       n: int = 20) -> pd.DataFrame:
-        """Връща топ N транзакции с най-висока аномалийна оценка."""
         scores = self.predict_scores(X)
         result = df.copy()
         result["anomaly_score"] = scores
         result["is_anomaly"]    = (scores >= self.threshold).astype(int)
+
+        cols = [c for c in ["txId", "anomaly_score", "is_anomaly",
+                             "label", "source"] if c in result.columns]
         return (result.sort_values("anomaly_score", ascending=False)
-                      .head(n)[["txId", "anomaly_score", "is_anomaly",
-                                 "label", "source"]])
+                      .head(n)[cols])
 
 
 if __name__ == "__main__":
+    import sys
+    import os
+    sys.path.insert(0, os.path.dirname(__file__))
     from data_loader import load_all
     from features import extract_features
 
-    df     = load_all()
+    df, gl = load_all()
     result = extract_features(df)
     X, y   = result["X"], result["y"]
 
-    detector = AnomalyDetector(threshold=0.5)
-    detector.fit(X, y)
+    # Само Elliptic за тест
+    mask  = df["source"].values == "elliptic"
+    X_ell = X[mask]
+    y_ell = y[mask]
 
-    metrics = detector.evaluate(X, y)
+    detector = AnomalyDetector(threshold=0.5)
+    detector.fit(X_ell, y_ell)
+    metrics = detector.evaluate(X_ell, y_ell)
 
     print("\nТОП 10 АНОМАЛИИ:")
-    print(detector.top_anomalies(X, df, n=10).to_string(index=False))
+    top = detector.top_anomalies(X_ell, df[mask].reset_index(drop=True))
+    print(top.to_string(index=False))

@@ -1,18 +1,117 @@
 data:
   elliptic_path: "data/raw/elliptic/"
   ethereum_path: "data/raw/ethereum/"
+  tornado_path: "data/raw/tornado/"
+  whale_path: "data/raw/whales/"
+  glassnode_path: "data/raw/glassnode/"
   period: ["2024-01-01", "2025-12-31"]
+
+sources:
+  elliptic:
+    nodes: 203769
+    edges: 234355
+    features: 166
+    labeled_normal: 45296
+    labeled_illicit: 1245
+    unknown: 157228
+  ethereum:
+    addresses_normal: 500
+    addresses_fraud: 500
+    max_txs_per_address: 10000
+  tornado_cash:
+    total_addresses: 10000
+    total_txs: 125000
+    deposits: 85000
+    withdrawals: 40000
+    avg_deposit_eth: 12.5
+  whales:
+    btc_addresses: 200
+    eth_addresses: 500
+    btc_min_balance: 10000
+    eth_min_balance: 50000
+    btc_min_tx: 100
+    eth_min_tx: 500
 
 model:
   graphsage:
     hidden_dim: 256
     num_layers: 3
     dropout: 0.3
+    epochs: 50
+    lr: 0.01
   isolation_forest:
     contamination: 0.026
-  threshold: 0.65
+    n_estimators: 200
+  one_class_svm:
+    nu: 0.05
+    kernel: "rbf"
+    gamma: "scale"
+  lof:
+    n_neighbors: 20
+    contamination: 0.026
+  autoencoder:
+    layers: [50, 32, 16, 8, 16, 32, 50]
+    epochs: 100
+    batch_size: 256
+    learning_rate: 0.001
+    early_stopping_patience: 10
+  ensemble:
+    weights:
+      graphsage: 0.30
+      autoencoder: 0.25
+      isolation_forest: 0.25
+      lof: 0.10
+      one_class_svm: 0.10
+  threshold:
+    low: 0.30
+    high: 0.80
+    default: 0.65
 
 anomaly:
   whale_transfer_pct: 0.10
   wallet_drain_pct: 0.95
   inflow_spike_btc: 30000
+  inflow_spike_eth: 500
+  smurfing_max_eth: 0.5
+  high_freq_threshold: 10
+
+attacks:
+  validation:
+    - name: "Poly Network"
+      date: "2021-08-10"
+      amount_usd: 625000000
+    - name: "Ronin Network"
+      date: "2022-03-23"
+      amount_usd: 625000000
+    - name: "Nomad Bridge"
+      date: "2022-08-01"
+      amount_usd: 190000000
+    - name: "Mango Markets"
+      date: "2022-10-11"
+      amount_usd: 117000000
+    - name: "Euler Finance"
+      date: "2023-03-13"
+      amount_usd: 197000000
+    - name: "Curve Finance"
+      date: "2023-07-30"
+      amount_usd: 47000000
+    - name: "KyberSwap"
+      date: "2023-11-22"
+      amount_usd: 48000000
+    - name: "Orbit Chain"
+      date: "2023-12-31"
+      amount_usd: 82000000
+    - name: "Radiant Capital"
+      date: "2024-01-02"
+      amount_usd: 4500000
+    - name: "WOOFi"
+      date: "2025-03-05"
+      amount_usd: 8500000
+
+deployment:
+  api_port: 8000
+  batch_size: 10000
+  max_latency_seconds: 3
+  retrain_interval_days: 90
+  alert_threshold: 0.80
+  review_threshold: 0.30
