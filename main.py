@@ -38,17 +38,19 @@ def save_predictions(df: pd.DataFrame, scores: np.ndarray,
                      threshold: float,
                      path: str = "results/metrics/predictions.csv"):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-
-    id_col = "txId" if "txId" in df.columns else df.index.name or "index"
-    cols   = [c for c in ["txId", "label", "source"] if c in df.columns]
-
-    out = df[cols].copy()
+    cols = [c for c in ["txId", "label", "source"] if c in df.columns]
+    out  = df[cols].copy()
     out["anomaly_score"] = scores
     out["is_anomaly"]    = (scores >= threshold).astype(int)
     out = out.sort_values("anomaly_score", ascending=False)
     out.to_csv(path, index=False)
     print(f"Предсказанията записани в: {path}")
     return out
+
+
+def _norm(arr: np.ndarray) -> np.ndarray:
+    mn, mx = arr.min(), arr.max()
+    return (arr - mn) / (mx - mn + 1e-8)
 
 
 def main():
@@ -86,38 +88,57 @@ def main():
         print("\n[4/4] Генериране на графики...")
 
         import torch
-        from models import (build_graph, train_isolation_forest,
-                            train_random_forest)
+        from models import build_graph, train_isolation_forest
 
-        if_model, _, if_scores = train_isolation_forest(X)
-        rf_model, _            = train_random_forest(X, y)
-        rf_probs               = rf_model.predict_proba(X)[:, 1]
+        # Isolation Forest
+        if_model, _, if_scores, _ = train_isolation_forest(X)
+        if_norm                   = _norm(if_scores)
 
+        # GraphSAGE от детектора
         data = build_graph(X, np.zeros(len(X)))
         detector.gs_model.eval()
         with torch.no_grad():
             out      = detector.gs_model(data.x, data.edge_index)
             gs_probs = torch.softmax(out, dim=1)[:, 1].numpy()
 
-        if_norm  = ((if_scores - if_scores.min()) /
-                    (if_scores.max() - if_scores.min() + 1e-8))
-        ensemble = 0.2 * if_norm + 0.5 * rf_probs + 0.3 * gs_probs
+        # Autoencoder от детектора
+        X_tensor = torch.tensor(X, dtype=torch.float32)
+        detector.ae_model.eval()
+        ae_scores = detector.ae_model.reconstruction_error(X_tensor).numpy()
+        ae_norm   = _norm(ae_scores)
+
+        # SVM scores
+        svm_norm = _norm(-detector.svm_model.score_samples(X))
+
+        # LOF scores
+        lof_norm = _norm(detector.lof_scores)
+
+        # Ансамбъл
+        ensemble = (0.25 * if_norm  +
+                    0.10 * svm_norm +
+                    0.10 * lof_norm +
+                    0.25 * ae_norm  +
+                    0.30 * gs_probs)
 
         plot_roc(y, {
-            "Random Forest": rf_probs,
-            "GraphSAGE":     gs_probs,
-            "Ансамбъл":      ensemble,
+            "Isolation Forest": if_norm,
+            "Autoencoder":      ae_norm,
+            "GraphSAGE":        gs_probs,
+            "Ансамбъл":         ensemble,
         })
         plot_confusion_matrix(
-            y, (ensemble >= args.threshold).astype(int)
+            y, (ensemble >= args.threshold).astype(int),
+            title="Confusion Matrix — Ансамбъл"
         )
         plot_score_distribution(ensemble, y, threshold=args.threshold)
         plot_precision_recall(y, {
-            "Random Forest": rf_probs,
-            "GraphSAGE":     gs_probs,
-            "Ансамбъл":      ensemble,
+            "Isolation Forest": if_norm,
+            "Autoencoder":      ae_norm,
+            "GraphSAGE":        gs_probs,
+            "Ансамбъл":         ensemble,
         })
-        plot_feature_importance(rf_model, names, top_n=20)
+
+        print("\nВсички графики записани в results/figures/")
 
     # ── Финален отчет ─────────────────────────────────────────────
     print("\n" + "=" * 60)
